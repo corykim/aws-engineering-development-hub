@@ -8,11 +8,40 @@
 
 {% elif context.get("/job/NodeType") == "dcv_node" %}
   # Add any customization you only want to run on dcv nodes
-  log_info "No additional customization found for dcv_node."
+  # Ansys runtime compat libraries staged on shared EFS: register with ldconfig so
+  # interactive Fluent/MAPDL (and any Ansys process) find them system-wide.
+  if [ -d /apps/ansys_inc/compat_libs ]; then
+    echo "/apps/ansys_inc/compat_libs" > /etc/ld.so.conf.d/99-ansys-compat.conf
+    ldconfig && log_info "Registered Ansys compat libs (/apps/ansys_inc/compat_libs)."
+  fi
+  # sysstat: sar/iostat/mpstat/pidstat for performance monitoring of interactive solves.
+  # enable + start --no-block (a --now start can deadlock cloud-init, which waits behind
+  # cloud-final for this very script); guards keep bootstrap resilient to unit-name drift.
+  if ! command -v sar >/dev/null 2>&1; then
+    dnf install -y sysstat && log_info "Installed sysstat (sar/iostat/mpstat/pidstat)."
+  fi
+  systemctl enable sysstat-collect.timer >/dev/null 2>&1 || true
+  systemctl start --no-block sysstat-collect.timer >/dev/null 2>&1 || true
 
 {% elif context.get("/job/NodeType") == "compute_node" %}
   # Add any customization you only want to run on compute_node nodes
-  log_info "No additional customization found for compute_node."
+  # Ansys runtime compat libraries staged on shared EFS: register with ldconfig so
+  # Fluent + MAPDL (incl. System Coupling child solvers) find them system-wide,
+  # removing the need for a per-job LD_LIBRARY_PATH.
+  if [ -d /apps/ansys_inc/compat_libs ]; then
+    echo "/apps/ansys_inc/compat_libs" > /etc/ld.so.conf.d/99-ansys-compat.conf
+    ldconfig && log_info "Registered Ansys compat libs (/apps/ansys_inc/compat_libs)."
+  fi
+  # sysstat: sar/iostat/mpstat/pidstat for job performance monitoring, plus periodic
+  # collection to /var/log/sa. enable + start --no-block (a --now start can deadlock
+  # cloud-init, which waits behind cloud-final for this very script); guards keep
+  # bootstrap resilient to unit-name drift. Nodes are ephemeral, so archive the sar
+  # binary to /data in-job if you need it after the node terminates.
+  if ! command -v sar >/dev/null 2>&1; then
+    dnf install -y sysstat && log_info "Installed sysstat (sar/iostat/mpstat/pidstat)."
+  fi
+  systemctl enable sysstat-collect.timer >/dev/null 2>&1 || true
+  systemctl start --no-block sysstat-collect.timer >/dev/null 2>&1 || true
 {% endif %}
 
 # Code written below this line  will be executed on all machines
