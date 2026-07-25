@@ -154,11 +154,24 @@ def send_job():
             shebang = False
 
         if check_job_node_count:
-            if str(check_job_node_count.group(1)) != str(nodect):
-                job_to_submit = job_to_submit.replace(
-                    "#PBS -l select=" + str(check_job_node_count.group(1)),
-                    "#PBS -l select=" + str(nodect),
-                )
+            # Rebuild the ENTIRE select spec, not just the node count. SOCA sizes
+            # ncpus/mpiprocs per node to the instance's core count (cpu_per_system).
+            # The stock code replaced only the leading node count and left any
+            # template-provided ncpus/mpiprocs (e.g. "ncpus=%cpus%") at the TOTAL
+            # cpu request, which on multi-node jobs yields per-node ncpus greater
+            # than the node's cores -> "Can Never Run: Insufficient amount of
+            # resource: ncpus". Always overwrite ncpus/mpiprocs with the per-node
+            # value so the request is placeable.
+            job_to_submit = re.sub(
+                r"#PBS -l select=\d+(?::\S+)?",
+                "#PBS -l select="
+                + str(nodect)
+                + ":ncpus="
+                + str(cpu_per_system)
+                + ":mpiprocs="
+                + str(cpu_per_system),
+                job_to_submit,
+            )
         else:
             if shebang:
                 # Add right after shebang
@@ -170,6 +183,8 @@ def send_job():
                     + str(nodect)
                     + ":ncpus="
                     + str(cpu_per_system)
+                    + ":mpiprocs="
+                    + str(cpu_per_system)
                     + "\n",
                 )
             else:
@@ -178,6 +193,8 @@ def send_job():
                     "#PBS -l select="
                     + str(nodect)
                     + ":ncpus="
+                    + str(cpu_per_system)
+                    + ":mpiprocs="
                     + str(cpu_per_system)
                     + " \n #Added by SOCA Web UI \n"
                     + job_to_submit
