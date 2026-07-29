@@ -14,6 +14,11 @@
     echo "/apps/ansys_inc/compat_libs" > /etc/ld.so.conf.d/99-ansys-compat.conf
     ldconfig && log_info "Registered Ansys compat libs (/apps/ansys_inc/compat_libs)."
   fi
+  # Ansys GUI deps: solver compat libs, Qt6 xcb platform plugin, Motif (libXm), and
+  # X11 bitmap fonts required by Fluent/Workbench/MAPDL launcher on Rocky 9.
+  # ncurses-compat-libs (libtinfo.so.5) and libnsl are solver deps shared with compute.
+  # libXp is intentionally omitted: removed from EL9 and not required by Ansys 2025+.
+  dnf install -y libnsl motif mesa-libGLU ncurses-compat-libs libxkbcommon xcb-util-cursor xcb-util-wm xcb-util-image xcb-util-keysyms xcb-util-renderutil xorg-x11-fonts-100dpi xorg-x11-fonts-75dpi
   # sysstat: sar/iostat/mpstat/pidstat for performance monitoring of interactive solves.
   # enable + start --no-block (a --now start can deadlock cloud-init, which waits behind
   # cloud-final for this very script); guards keep bootstrap resilient to unit-name drift.
@@ -32,6 +37,9 @@
     echo "/apps/ansys_inc/compat_libs" > /etc/ld.so.conf.d/99-ansys-compat.conf
     ldconfig && log_info "Registered Ansys compat libs (/apps/ansys_inc/compat_libs)."
   fi
+  # Ansys solver deps for headless batch runs (AL2023 compute nodes).
+  # GUI/xcb/font packages are intentionally omitted: not needed for batch solves.
+  dnf install -y libnsl libxkbcommon ncurses-compat-libs
   # sysstat: sar/iostat/mpstat/pidstat for job performance monitoring, plus periodic
   # collection to /var/log/sa. enable + start --no-block (a --now start can deadlock
   # cloud-init, which waits behind cloud-final for this very script); guards keep
