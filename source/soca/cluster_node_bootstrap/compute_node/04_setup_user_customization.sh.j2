@@ -8,6 +8,17 @@
 
 {% elif context.get("/job/NodeType") == "dcv_node" %}
   # Add any customization you only want to run on dcv nodes
+
+  # GDM creates ~/.local as root when initializing the console session before the user's
+  # first interactive login. gdm-x-session (running as the user) then aborts because it
+  # cannot write its log to ~/.local/share/xorg/, and the user sees a permanent login loop.
+  # Pre-create the path and force correct ownership so Xorg can always write its log.
+  _dcv_owner="{{ context.get("/dcv/SessionOwner") }}"
+  _dcv_home=$(eval echo ~${_dcv_owner})
+  mkdir -p "${_dcv_home}/.local/share/xorg"
+  chown -R ${_dcv_owner} "${_dcv_home}/.local"
+  log_info "Ensured .local ownership for ${_dcv_owner}"
+
   # Ansys runtime compat libraries staged on shared EFS: register with ldconfig so
   # interactive Fluent/MAPDL (and any Ansys process) find them system-wide.
   if [ -d /apps/ansys_inc/compat_libs ]; then
