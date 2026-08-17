@@ -8,36 +8,147 @@
 
 {% elif context.get("/job/NodeType") == "dcv_node" %}
   # Add any customization you only want to run on dcv nodes
-
-  # GDM creates ~/.local as root when initializing the console session before the user's
-  # first interactive login. gdm-x-session (running as the user) then aborts because it
-  # cannot write its log to ~/.local/share/xorg/, and the user sees a permanent login loop.
-  # Pre-create the path and force correct ownership so Xorg can always write its log.
-  _dcv_owner="{{ context.get("/dcv/SessionOwner") }}"
-  _dcv_home=$(eval echo ~${_dcv_owner})
-  mkdir -p "${_dcv_home}/.local/share/xorg"
-  chown -R ${_dcv_owner} "${_dcv_home}/.local"
-  log_info "Ensured .local ownership for ${_dcv_owner}"
-
   # Ansys runtime compat libraries staged on shared EFS: register with ldconfig so
   # interactive Fluent/MAPDL (and any Ansys process) find them system-wide.
   if [ -d /apps/ansys_inc/compat_libs ]; then
     echo "/apps/ansys_inc/compat_libs" > /etc/ld.so.conf.d/99-ansys-compat.conf
     ldconfig && log_info "Registered Ansys compat libs (/apps/ansys_inc/compat_libs)."
   fi
-  # Ansys GUI deps: solver compat libs, Qt6 xcb platform plugin, Motif (libXm), and
-  # X11 bitmap fonts required by Fluent/Workbench/MAPDL launcher on Rocky 9.
-  # ncurses-compat-libs (libtinfo.so.5) and libnsl are solver deps shared with compute.
-  # libXp is intentionally omitted: removed from EL9 and not required by Ansys 2025+.
-  dnf install -y libnsl motif mesa-libGLU ncurses-compat-libs libxkbcommon xcb-util-cursor xcb-util-wm xcb-util-image xcb-util-keysyms xcb-util-renderutil xorg-x11-fonts-100dpi xorg-x11-fonts-75dpi
+  # XCB libraries required by the Qt xcb platform plugin used by Ansys Fluent,
+  # Launcher, and Workbench. Rocky Linux 9 minimal install omits these.
+  # xcb-util-image and xcb-util-cursor may already be present via DCV deps; the
+  # guard is idempotent since dnf skips already-installed packages.
+  dnf install -y xcb-util-wm xcb-util-image xcb-util-keysyms xcb-util-renderutil xcb-util-cursor libxkbcommon-x11 >/dev/null 2>&1 && log_info "Installed Qt XCB utility libraries."
   # sysstat: sar/iostat/mpstat/pidstat for performance monitoring of interactive solves.
   # enable + start --no-block (a --now start can deadlock cloud-init, which waits behind
   # cloud-final for this very script); guards keep bootstrap resilient to unit-name drift.
   if ! command -v sar >/dev/null 2>&1; then
     dnf install -y sysstat && log_info "Installed sysstat (sar/iostat/mpstat/pidstat)."
   fi
-  systemctl enable sysstat-collect.timer >/dev/null 2>&1 || true
+systemctl enable sysstat-collect.timer >/dev/null 2>&1 || true
   systemctl start --no-block sysstat-collect.timer >/dev/null 2>&1 || true
+  # NVIDIA driver + Xorg config for DCV GPU desktops.
+  # If GPU hardware is present but the driver was not installed by the bootstrap
+  # (e.g. the GRID .run installer failed against a newer kernel), install via the
+  # NVIDIA CUDA repo using DKMS so the module builds against whatever kernel is
+  # running. After install, modprobe loads the module without a reboot.
+  if lspci 2>/dev/null | grep -qi nvidia && ! command -v nvidia-smi >/dev/null 2>&1; then
+    log_info "NVIDIA GPU detected but driver missing; installing via CUDA repo."
+    dnf config-manager --add-repo https://developer.download.nvidia.com/compute/cuda/repos/rhel9/x86_64/cuda-rhel9.repo
+    dnf module install -y nvidia-driver:latest-dkms
+    modprobe nvidia >/dev/null 2>&1 || true
+    log_info "Installed NVIDIA driver via CUDA repo."
+  fi
+  # Generate Xorg config only when the driver is now present and no config exists.
+  # nvidia-xconfig ships with both the GRID .run installer and the CUDA repo packages.
+  if lspci 2>/dev/null | grep -qi nvidia && command -v nvidia-smi >/dev/null 2>&1 && [ ! -f /etc/X11/xorg.conf ]; then
+    nvidia-xconfig --preserve-busid --enable-all-gpus >/dev/null 2>&1
+    systemctl try-restart dcvserver >/dev/null 2>&1 || true
+    log_info "Generated Xorg config via nvidia-xconfig; dcvserver restarted."
+  fi
+  # Ansys/MPI environment for all users on this virtual desktop.
+  # /etc/environment is read by PAM for interactive/DCV sessions.
+  # /etc/profile.d/ansys.sh is sourced by PBS batch jobs and login shells.
+  # Both are written so vars are available in all contexts.
+  if ! grep -q 'AWP_ROOT261' /etc/environment 2>/dev/null; then
+    cat >> /etc/environment << 'ENVEOF'
+
+AWP_ROOT252=/apps/ansys_inc/v252
+AWP_ROOT261=/apps/ansys_inc/v261
+ANSYSLMD_LICENSE_FILE=1055@10.200.58.76
+LSTC_LICENSE=ansys
+MPIROOT=/apps/openmpi/5.0.6
+ENVEOF
+    log_info "Appended Ansys/MPI vars to /etc/environment."
+  fi
+  cat > /etc/profile.d/ansys.sh << 'PROFEOF'
+export AWP_ROOT252=/apps/ansys_inc/v252
+export AWP_ROOT261=/apps/ansys_inc/v261
+export ANSYSLMD_LICENSE_FILE=1055@10.200.58.76
+export LSTC_LICENSE=ansys
+export MPIROOT=/apps/openmpi/5.0.6
+export LD_LIBRARY_PATH=/apps/openmpi/5.0.6/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+export PATH=/apps/openmpi/5.0.6/bin:$PATH
+
+alias fluent25="$AWP_ROOT252/fluent/bin/fluent"
+alias fluent26="$AWP_ROOT261/fluent/bin/fluent"
+alias fluent=fluent26
+
+alias launcher25="$AWP_ROOT252/ansys/bin/launcher"
+alias launcher26="$AWP_ROOT261/ansys/bin/launcher"
+alias launcher=launcher26
+
+alias lsprepost25="$AWP_ROOT252/ansys/bin/lsprepost"
+alias lsprepost26="$AWP_ROOT261/ansys/bin/lsprepost"
+alias lsprepost=lsprepost26
+
+alias wb25="$AWP_ROOT252/Framework/bin/Linux64/runwb2"
+alias wb26="$AWP_ROOT261/Framework/bin/Linux64/runwb2"
+alias wb=wb26
+PROFEOF
+  chmod 644 /etc/profile.d/ansys.sh
+  log_info "Wrote Ansys/MPI vars and aliases to /etc/profile.d/ansys.sh."
+  # Ansys desktop launchers for v252 and v261: stage thumbnail icons to the shared
+  # EFS path once (idempotent guard on fluent.png), write .desktop files to
+  # /usr/share/applications/, then copy them to the DCV session owner's Desktop/.
+  # Icons live at customizations/resources/icons/ in the bootstrap asset bundle and
+  # are deployed to /apps/resources/icons/ on EFS so every DCV node can read them
+  # without needing them on local disk.
+  [ -z "${SOCA_BOOTSTRAP_ASSETS_FOLDER}" ] && source /etc/environment 2>/dev/null || true
+  _ICONS_SRC="${SOCA_BOOTSTRAP_ASSETS_FOLDER}/customizations/resources/icons"
+  if [ ! -f /apps/resources/icons/fluent.png ] && [ -d "${_ICONS_SRC}" ]; then
+    install -d /apps/resources/icons
+    install -m 644 "${_ICONS_SRC}/fluent.png"    /apps/resources/icons/fluent.png
+    install -m 644 "${_ICONS_SRC}/mechanical.png" /apps/resources/icons/mechanical.png
+    install -m 644 "${_ICONS_SRC}/lsdyna.jpg"    /apps/resources/icons/lsdyna.jpg
+    install -m 644 "${_ICONS_SRC}/workbench.png" /apps/resources/icons/workbench.png
+    log_info "Staged Ansys icons to /apps/resources/icons/."
+  fi
+  for _spec in \
+    "ansys-fluent-2025r2|Fluent 2025 R2|/apps/ansys_inc/v252/fluent/bin/fluent|/apps/resources/icons/fluent.png" \
+    "ansys-fluent-2026r1|Fluent 2026 R1|/apps/ansys_inc/v261/fluent/bin/fluent|/apps/resources/icons/fluent.png" \
+    "ansys-launcher-2025r2|Ansys Launcher 2025 R2|/apps/ansys_inc/v252/ansys/bin/launcher|/apps/resources/icons/mechanical.png" \
+    "ansys-launcher-2026r1|Ansys Launcher 2026 R1|/apps/ansys_inc/v261/ansys/bin/launcher|/apps/resources/icons/mechanical.png" \
+    "ansys-lsprepost-2025r2|LS-PrePost 2025 R2|/apps/ansys_inc/v252/ansys/bin/lsprepost|/apps/resources/icons/lsdyna.jpg" \
+    "ansys-lsprepost-2026r1|LS-PrePost 2026 R1|/apps/ansys_inc/v261/ansys/bin/lsprepost|/apps/resources/icons/lsdyna.jpg" \
+    "ansys-workbench-2025r2|Workbench 2025 R2|/apps/ansys_inc/v252/Framework/bin/Linux64/runwb2|/apps/resources/icons/workbench.png" \
+    "ansys-workbench-2026r1|Workbench 2026 R1|/apps/ansys_inc/v261/Framework/bin/Linux64/runwb2|/apps/resources/icons/workbench.png"; do
+    _id="${_spec%%|*}"; _rest="${_spec#*|}"; _name="${_rest%%|*}"; _rest="${_rest#*|}"; _exec="${_rest%%|*}"; _icon="${_rest##*|}"
+    cat > "/usr/share/applications/${_id}.desktop" << DEOF
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=${_name}
+Exec=${_exec}
+Icon=${_icon}
+Terminal=false
+Categories=Science;Engineering;
+DEOF
+    chmod 644 "/usr/share/applications/${_id}.desktop"
+  done
+  _DCVOWNER="{{ context.get("/dcv/SessionOwner") or context.get("/job/JobOwner") or "" }}"
+  if [ -n "${_DCVOWNER}" ]; then
+    _OWNER_HOME=$(getent passwd "${_DCVOWNER}" | cut -d: -f6)
+    if [ -n "${_OWNER_HOME}" ] && [ -d "${_OWNER_HOME}" ]; then
+      # GDM creates ~/.local as root when starting the console session before the user
+      # logs in; gdm-x-session then aborts because it cannot write its Xorg log to
+      # ~/.local/share/xorg/, producing a permanent login loop. Fix ownership first,
+      # before any subsequent install -d creates subdirectories under .local.
+      mkdir -p "${_OWNER_HOME}/.local/share/xorg"
+      chown -R "${_DCVOWNER}" "${_OWNER_HOME}/.local"
+      install -d -o "${_DCVOWNER}" -m 755 "${_OWNER_HOME}/Desktop"
+      for _f in /usr/share/applications/ansys-*.desktop; do
+        install -m 755 -o "${_DCVOWNER}" "${_f}" "${_OWNER_HOME}/Desktop/"
+      done
+      # Also install to ~/.local/share/applications/ so launchers appear in the
+      # GNOME Activities panel without requiring any shell extension.
+      install -d -o "${_DCVOWNER}" -m 755 "${_OWNER_HOME}/.local/share/applications"
+      for _f in /usr/share/applications/ansys-*.desktop; do
+        install -m 644 -o "${_DCVOWNER}" "${_f}" "${_OWNER_HOME}/.local/share/applications/"
+      done
+      log_info "Installed Ansys launchers to Desktop/ and .local/share/applications/."
+    fi
+  fi
 
 {% elif context.get("/job/NodeType") == "compute_node" %}
   # Add any customization you only want to run on compute_node nodes
@@ -48,9 +159,6 @@
     echo "/apps/ansys_inc/compat_libs" > /etc/ld.so.conf.d/99-ansys-compat.conf
     ldconfig && log_info "Registered Ansys compat libs (/apps/ansys_inc/compat_libs)."
   fi
-  # Ansys solver deps for headless batch runs (AL2023 compute nodes).
-  # GUI/xcb/font packages are intentionally omitted: not needed for batch solves.
-  dnf install -y libnsl libxkbcommon ncurses-compat-libs
   # sysstat: sar/iostat/mpstat/pidstat for job performance monitoring, plus periodic
   # collection to /var/log/sa. enable + start --no-block (a --now start can deadlock
   # cloud-init, which waits behind cloud-final for this very script); guards keep
@@ -61,6 +169,50 @@
   fi
   systemctl enable sysstat-collect.timer >/dev/null 2>&1 || true
   systemctl start --no-block sysstat-collect.timer >/dev/null 2>&1 || true
+  # Ansys/MPI environment: written to both /etc/environment (PAM, interactive
+  # sessions) and /etc/profile.d/ansys.sh (PBS batch jobs and login shells).
+  if ! grep -q 'AWP_ROOT261' /etc/environment 2>/dev/null; then
+    cat >> /etc/environment << 'ENVEOF'
+
+AWP_ROOT252=/apps/ansys_inc/v252
+AWP_ROOT261=/apps/ansys_inc/v261
+ANSYSLMD_LICENSE_FILE=1055@10.200.58.76
+LSTC_LICENSE=ansys
+MPIROOT=/apps/openmpi/5.0.6
+ENVEOF
+    log_info "Appended Ansys/MPI vars to /etc/environment."
+  fi
+  cat > /etc/profile.d/ansys.sh << 'PROFEOF'
+export AWP_ROOT252=/apps/ansys_inc/v252
+export AWP_ROOT261=/apps/ansys_inc/v261
+export ANSYSLMD_LICENSE_FILE=1055@10.200.58.76
+export LSTC_LICENSE=ansys
+export MPIROOT=/apps/openmpi/5.0.6
+export LD_LIBRARY_PATH=/apps/openmpi/5.0.6/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+export PATH=/apps/openmpi/5.0.6/bin:$PATH
+
+alias fluent25="$AWP_ROOT252/fluent/bin/fluent"
+alias fluent26="$AWP_ROOT261/fluent/bin/fluent"
+alias fluent=fluent26
+
+alias launcher25="$AWP_ROOT252/ansys/bin/launcher"
+alias launcher26="$AWP_ROOT261/ansys/bin/launcher"
+alias launcher=launcher26
+
+alias lsprepost25="$AWP_ROOT252/ansys/bin/lsprepost"
+alias lsprepost26="$AWP_ROOT261/ansys/bin/lsprepost"
+alias lsprepost=lsprepost26
+
+alias wb25="$AWP_ROOT252/Framework/bin/Linux64/runwb2"
+alias wb26="$AWP_ROOT261/Framework/bin/Linux64/runwb2"
+alias wb=wb26
+PROFEOF
+  chmod 644 /etc/profile.d/ansys.sh
+  log_info "Wrote Ansys/MPI vars and aliases to /etc/profile.d/ansys.sh."
+  if [ ! -f /etc/ld.so.conf.d/99-openmpi.conf ]; then
+    echo "/apps/openmpi/5.0.6/lib" > /etc/ld.so.conf.d/99-openmpi.conf
+    ldconfig && log_info "Registered OpenMPI libs in ldconfig cache."
+  fi
 {% endif %}
 
 # Code written below this line  will be executed on all machines
